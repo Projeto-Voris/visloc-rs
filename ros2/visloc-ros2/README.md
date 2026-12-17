@@ -8,7 +8,7 @@ needed to build or run them**, and they still join an ordinary ROS 2 graph.
 
 | binary | what it does |
 |---|---|
-| `visloc_vio_node` | Stereo-inertial VIO: the repository's faithful Basalt port (`pipelines/basalt`) fed from two `sensor_msgs/Image` streams and `sensor_msgs/Imu`. Publishes odometry, pose, path and TF; opt-in (`mapper:=true`), also the online mapper's loop-closed poses and `map -> odom`. |
+| `visloc_vio_node` | Stereo-inertial VIO: the repository's faithful Basalt port (`pipelines/basalt`) fed from two `sensor_msgs/Image` streams and `sensor_msgs/Imu`. Publishes odometry, pose, path, TF, an active-window landmark cloud and a cam0 tracked-feature image; opt-in (`mapper:=true`), also the online mapper's loop-closed poses and `map -> odom`. |
 | `visloc_localize_node` | Map-based localization: loads a COLMAP model plus a landmark descriptor store at start, extracts SIFT on each incoming image, matches against the map and solves PnP-RANSAC. Publishes the camera pose, inlier count and diagnostics. |
 | `visloc_map_localize_node` | Robot-style map localization: loads a map saved by the stereo-inertial SLAM (`basalt_euroc_online_slam_demo --save-map`), localizes camera images against it and corrects the VIO odometry into the map frame. Publishes `/tf` `map -> odom` (REP-105), the body pose in the map and diagnostics. |
 | `visloc_wheel_calibration_node` | A robot's wheel odometry calibrated while driving, against `visloc_vio_node` and `visloc_map_localize_node`'s localizations: where the wheel odometry is measured relative to `base_link`, the lean of `base_link`, and the map's scale. Publishes the wheel odometry as `base_link`'s pose and `odom -> base_link`, for `visloc_map_localize_node`. |
@@ -64,6 +64,11 @@ frame; see [the online mapper](#online-mapper-mappertrue) below.
 | `odom` | `nav_msgs/Odometry` | out | pose of the IMU (body), or of `base_frame`, in a gravity-aligned, z-up `odom` frame; twist in that frame |
 | `pose` | `geometry_msgs/PoseStamped` | out | same pose |
 | `path` | `nav_msgs/Path` | out | last `path_max_length` poses |
+| `landmarks_cloud` | `sensor_msgs/PointCloud2` | out | with the online mapper, the accumulated 2 cm voxel map in `map_frame`, refreshed on map changes and published after final optimization; without the mapper, active VIO-window landmarks in `odom_frame` |
+| `global_path` | `nav_msgs/Path` | out | with the online mapper, unbounded live path snapshots and the complete final loop-closed trajectory after optimization |
+| `global_landmarks_cloud` | `sensor_msgs/PointCloud2` | out | with the online mapper, the accumulated 2 cm voxel map, including the final optimized snapshot |
+| `landmarks_delta` | `sensor_msgs/PointCloud2` | out | newly occupied 2 cm map voxels in `map_frame`; intended for bounded RViz history |
+| `debug_image` | `sensor_msgs/Image` | out | mono8 cam0 image with KLT tracks marked, refreshed every other frame |
 | `/tf` | `tf2_msgs/TFMessage` | out | `odom_frame -> body_frame`, or `odom_frame -> base_frame`; with `mapper`, also `map_frame -> odom_frame` |
 | `map_pose` | `geometry_msgs/PoseStamped` | out | only with `mapper`: the same pose in `map_frame`, loop-closure corrected |
 | `map_path` | `nav_msgs/Path` | out | only with `mapper` and `publish_path`: last `path_max_length` `map_pose`s |
@@ -80,6 +85,7 @@ Parameters (`--name value`, `--name=value` or `--ros-args -p name:=value`):
 | `config` | required | Basalt VIO config JSON |
 | `odom_frame` / `body_frame` | `odom` / `imu_link` | output frame ids; `body_frame` is the IMU's frame |
 | `base_frame` | none | publish this frame's pose instead of the IMU's, e.g. `base_link` (REP-105 `odom -> base_link`), placed by the `/tf_static` transform between `body_frame` and it; nothing is published until that transform arrives |
+| `debug_image_frame` | `camera_infra1_optical_frame` | frame ID for the tracked-feature image |
 | `publish_tf`, `publish_path` | `true` | |
 | `path_max_length` | `2000` | |
 | `stereo_sync_tolerance_ms` | `2.0` | max left/right stamp difference |
@@ -97,6 +103,8 @@ Parameters (`--name value`, `--name=value` or `--ros-args -p name:=value`):
 | `map_frame` | `map` | with `mapper` |
 | `mapper_queue` | `64` | mapper packets waiting for the mapper; when full, new packets are dropped (counted as `mapper_dropped`) |
 | `mapper_optimize_every_k` | `100` | new keyframes between background global BA passes (the demo's `--optimize-every-k`) |
+| `mapper_loop_closure_factors` | `false` | add accepted metric loop-closure factors to global BA |
+| `mapper_pose_graph_loops` | `false` | apply accepted loop edges in the pose graph; enable with `mapper_loop_closure_factors` |
 | `mapper_trajectory_out` | none | on SIGINT/SIGTERM, write the loop-closed trajectory of every frame here (TUM) |
 | `lost_min_observations` | `0` (off) | fewer tracked observations than this in a frame is weak tracking ([lost tracking](#lost-tracking)) |
 | `lost_after_s` | `0.5` | weak tracking for this long is lost tracking |

@@ -556,6 +556,12 @@ impl BasaltVioEstimatorStage {
             imu_count,
         })
     }
+
+    /// World positions of the landmarks hosted by the active VIO window.
+    pub fn landmark_positions_world(&self) -> Vec<(u64, Vector3<f64>)> {
+        self.estimator.landmark_positions_world()
+    }
+
     /// Queues a factor from outside the VIO on an active frame (see
     /// [`BasaltVioEstimator::add_external_factor`]).
     pub fn add_external_factor(&mut self, factor: crate::vio::ExternalFactor) {

@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use visloc_core::geometry::SE3;
 
@@ -55,6 +55,7 @@ use crate::vio::MargData;
 /// keyframe), so this caps the backlog near 100 MB; the online demo, which
 /// may block its VIO, uses 256.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 64;
+const LANDMARK_VOXEL_SIZE_M: f64 = 0.02;
 
 /// Builds the online mapper from the VIO's calibration and Basalt config,
 /// with the online demo's default settings (`--num-opt-iter 10`, the
@@ -202,10 +203,67 @@ struct SessionShared {
     status: Mutex<MapperStatus>,
     /// Every VIO frame since the session started: `frame_id -> (stamp, T_odom_imu)`.
     vio_trajectory: Mutex<BTreeMap<u64, (i64, SE3)>>,
+    landmark_cloud: Mutex<VoxelLandmarkMap>,
     /// Packets sent and not yet received by the mapper thread.
     queued: AtomicUsize,
     /// Set when the session is dropped without [`MapperSession::finish`].
     cancel: AtomicBool,
+}
+
+#[derive(Default)]
+struct VoxelLandmarkMap {
+    points: BTreeMap<[i64; 3], [f32; 3]>,
+    pending_delta: BTreeMap<[i64; 3], [f32; 3]>,
+    generation: u64,
+}
+
+impl VoxelLandmarkMap {
+    fn replace(&mut self, positions: impl IntoIterator<Item = [f64; 3]>) {
+        let mut points = BTreeMap::new();
+        for position in positions {
+            if !position.iter().all(|coordinate| coordinate.is_finite()) {
+                continue;
+            }
+            let point = position.map(|coordinate| coordinate as f32);
+            if !point.iter().all(|coordinate| coordinate.is_finite()) {
+                continue;
+            }
+            let mut cell = [0_i64; 3];
+            let mut valid_cell = true;
+            for (index, coordinate) in position.iter().enumerate() {
+                let scaled = (coordinate / LANDMARK_VOXEL_SIZE_M).floor();
+                if !scaled.is_finite() || scaled < i64::MIN as f64 || scaled > i64::MAX as f64 {
+                    valid_cell = false;
+                    break;
+                }
+                cell[index] = scaled as i64;
+            }
+            if !valid_cell {
+                continue;
+            }
+            points.entry(cell).or_insert(point);
+        }
+        if points == self.points {
+            return;
+        }
+        for (&cell, &point) in &points {
+            if self.points.get(&cell) != Some(&point) {
+                self.pending_delta.insert(cell, point);
+            }
+        }
+        self.points = points;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn snapshot(&self) -> Vec<[f32; 3]> {
+        self.points.values().copied().collect()
+    }
+
+    fn take_delta(&mut self) -> Vec<[f32; 3]> {
+        std::mem::take(&mut self.pending_delta)
+            .into_values()
+            .collect()
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -219,6 +277,8 @@ pub struct FinishedMap {
     pub keyframe_count: usize,
     /// Every VIO frame of the session, `(header stamp ns, T_map_imu)`.
     pub trajectory: Vec<(i64, SE3)>,
+    /// The accumulated, 2 cm voxel-filtered landmarks in the final map frame.
+    pub landmarks: Vec<[f32; 3]>,
 }
 
 /// One online mapper run, from the VIO's (re)start to shutdown.
@@ -237,6 +297,7 @@ impl MapperSession {
         let shared = Arc::new(SessionShared {
             status: Mutex::new(MapperStatus::default()),
             vio_trajectory: Mutex::new(BTreeMap::new()),
+            landmark_cloud: Mutex::new(VoxelLandmarkMap::default()),
             queued: AtomicUsize::new(0),
             cancel: AtomicBool::new(false),
         });
@@ -310,6 +371,27 @@ impl MapperSession {
         lock(&self.shared.status).clone()
     }
 
+    /// Returns and drains newly occupied map voxels, with an optional full
+    /// snapshot for low-rate publication.
+    pub fn take_landmark_cloud_update(
+        &self,
+        known_generation: u64,
+        include_snapshot: bool,
+    ) -> Option<(u64, Option<Vec<[f32; 3]>>, Vec<[f32; 3]>)> {
+        let mut cloud = lock(&self.shared.landmark_cloud);
+        let generation = cloud.generation;
+        if generation == 0 || (generation == known_generation && !include_snapshot) {
+            return None;
+        }
+        let snapshot = include_snapshot.then(|| cloud.snapshot());
+        let delta = if generation != known_generation {
+            cloud.take_delta()
+        } else {
+            Vec::new()
+        };
+        Some((generation, snapshot, delta))
+    }
+
     /// Lets the mapper ingest the packets still queued, runs its final
     /// global optimization and applies the keyframe corrections to every
     /// VIO frame of the session.
@@ -327,6 +409,10 @@ impl MapperSession {
         let report = mapper
             .finalize()
             .map_err(|error| format!("final mapper optimization: {error}"))?;
+        let mut landmark_cloud = lock(&self.shared.landmark_cloud);
+        landmark_cloud.replace(mapper.inner().landmark_positions_world());
+        let landmarks = landmark_cloud.snapshot();
+        drop(landmark_cloud);
         let keyframes = result_keyframe_poses(&report.result);
         let vio_trajectory = std::mem::take(&mut *lock(&self.shared.vio_trajectory));
         let trajectory = propagate_interpolated(&vio_trajectory, &keyframes)
@@ -334,6 +420,7 @@ impl MapperSession {
         Ok(FinishedMap {
             keyframe_count: keyframes.len(),
             trajectory,
+            landmarks,
         })
     }
 }
@@ -359,6 +446,7 @@ fn run_mapper(
     // CPU contention against the real-time frontend and estimator threads.
     crate::rt_priority::set_current_thread_priority_below_normal_best_effort();
     let mut tracker = OptimizedPoseTracker::default();
+    let mut last_landmark_snapshot = Instant::now();
     loop {
         let mut packet = match receiver.recv_timeout(Duration::from_millis(500)) {
             Ok(packet) => packet,
@@ -394,6 +482,13 @@ fn run_mapper(
                     status.map_from_odom = map_from_odom;
                     status.correction_keyframe = Some(keyframe);
                 }
+                drop(status);
+                if report.optimize_merge.is_some()
+                    || last_landmark_snapshot.elapsed() >= Duration::from_secs(1)
+                {
+                    lock(&shared.landmark_cloud).replace(mapper.inner().landmark_positions_world());
+                    last_landmark_snapshot = Instant::now();
+                }
             }
             Err(error) => {
                 let errors = {
@@ -424,6 +519,28 @@ mod tests {
 
     fn close(a: &SE3, b: &SE3) -> bool {
         (a.translation - b.translation).norm() < 1e-12 && a.rotation.angle_to(&b.rotation) < 1e-12
+    }
+
+    #[test]
+    fn voxel_landmark_map_deduplicates_and_tracks_new_cells() {
+        let mut cloud = VoxelLandmarkMap::default();
+        cloud.replace([
+            [0.001, 0.0, 0.0],
+            [0.019, 0.0, 0.0],
+            [-0.001, 0.0, 0.0],
+            [0.021, 0.0, 0.0],
+            [f64::NAN, 0.0, 0.0],
+        ]);
+        assert_eq!(cloud.snapshot().len(), 3);
+        assert_eq!(cloud.take_delta().len(), 3);
+
+        cloud.replace([[0.001, 0.0, 0.0], [-0.001, 0.0, 0.0], [0.021, 0.0, 0.0]]);
+        assert_eq!(cloud.snapshot().len(), 3);
+        assert!(cloud.take_delta().is_empty());
+
+        cloud.replace([[0.001, 0.0, 0.0], [0.021, 0.0, 0.0], [0.041, 0.0, 0.0]]);
+        assert_eq!(cloud.snapshot().len(), 3);
+        assert_eq!(cloud.take_delta().len(), 1);
     }
 
     #[test]

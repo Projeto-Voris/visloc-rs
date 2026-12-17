@@ -602,11 +602,13 @@ mod tests {
     fn export_reprojects_landmarks_onto_their_observations() {
         let (mapper, points) = synthetic_mapper();
         let export = mapper.localization_map().expect("export");
+        let world_points = mapper.landmark_positions_world();
 
         assert_eq!(export.map.cameras.len(), 2);
         assert_eq!(export.images.len(), 4);
         assert_eq!(export.map.keyframes.len(), 4);
         assert_eq!(export.map.landmarks.len(), points.len());
+        assert_eq!(world_points.len(), points.len());
         assert_eq!(export.descriptors.len(), points.len());
         assert_eq!(
             export.images[0],
@@ -621,6 +623,7 @@ mod tests {
         for (track_id, point) in points.iter().enumerate() {
             let landmark = &export.map.landmarks[&(track_id as u64)];
             assert!((landmark.position - point).norm() < 1e-9);
+            assert!((nalgebra::Point3::from(world_points[track_id]) - point).norm() < 1e-9);
             assert_eq!(landmark.observations.len(), 4);
             for observation in &landmark.observations {
                 let keyframe = &export.map.keyframes[&observation.frame_id];

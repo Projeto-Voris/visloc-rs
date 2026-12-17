@@ -20,6 +20,7 @@
 use std::fmt;
 
 use crate::msgs::Image;
+use visloc_basalt::{RawU16Image, TrackObservation};
 
 /// Pixel storage of a decoded luma image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -247,10 +248,62 @@ pub fn mono8_image(header: crate::msgs::Header, width: u32, height: u32, data: V
     }
 }
 
+/// Draws cam0 KLT tracks on the current luma image as a compact mono8 image.
+pub fn tracked_features_image(
+    header: crate::msgs::Header,
+    source: &RawU16Image,
+    observations: &[TrackObservation],
+) -> Image {
+    let width = source.width();
+    let height = source.height();
+    let mut data: Vec<u8> = source
+        .pixels()
+        .iter()
+        .map(|pixel| (pixel >> 8) as u8)
+        .collect();
+
+    for observation in observations.iter().filter(|item| item.camera_id == 0) {
+        if !observation.pixel.x.is_finite() || !observation.pixel.y.is_finite() {
+            continue;
+        }
+        let x = observation.pixel.x.round();
+        let y = observation.pixel.y.round();
+        if x < 0.0 || y < 0.0 || x >= width as f64 || y >= height as f64 {
+            continue;
+        }
+        let (x, y) = (x as isize, y as isize);
+        for dy in -3isize..=3 {
+            for dx in -3isize..=3 {
+                let px = x + dx;
+                let py = y + dy;
+                if px < 0 || py < 0 || px >= width as isize || py >= height as isize {
+                    continue;
+                }
+                let radius = dx.abs().max(dy.abs());
+                if radius == 3 || dx == 0 || dy == 0 {
+                    data[py as usize * width + px as usize] = if radius == 3 { 0 } else { 255 };
+                }
+            }
+        }
+    }
+
+    Image {
+        header,
+        height: height as u32,
+        width: width as u32,
+        encoding: "mono8".into(),
+        is_bigendian: 0,
+        step: width as u32,
+        data,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::msgs::Header;
+    use nalgebra::Point2;
+    use visloc_basalt::TrackObservation;
 
     fn image(encoding: &str, width: u32, height: u32, step: u32, data: Vec<u8>) -> Image {
         Image {
@@ -338,5 +391,33 @@ mod tests {
         assert_eq!(luma.to_unit_f32(), vec![0.0, 1.0]);
         let raw = luma.to_basalt().unwrap();
         assert_eq!(raw.width(), 2);
+    }
+
+    #[test]
+    fn tracked_feature_overlay_marks_only_cam0_observations() {
+        let source = RawU16Image::new(9, 9, vec![0x4000; 81]).unwrap();
+        let observations = [
+            TrackObservation {
+                track_id: 1,
+                frame_id: 0,
+                timestamp_ns: 0,
+                camera_id: 0,
+                pixel: Point2::new(4.0, 4.0),
+            },
+            TrackObservation {
+                track_id: 2,
+                frame_id: 0,
+                timestamp_ns: 0,
+                camera_id: 1,
+                pixel: Point2::new(0.0, 0.0),
+            },
+        ];
+
+        let overlay = tracked_features_image(Header::default(), &source, &observations);
+
+        assert_eq!(overlay.encoding, "mono8");
+        assert_eq!((overlay.width, overlay.height, overlay.step), (9, 9, 9));
+        assert_eq!(overlay.data[4 * 9 + 4], 255);
+        assert_eq!(overlay.data[0], 64);
     }
 }

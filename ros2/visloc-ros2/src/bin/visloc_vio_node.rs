@@ -42,6 +42,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use nalgebra::Vector3;
+use ros2_client::Publisher;
 
 use visloc_basalt::mapper_correction::tum_string;
 use visloc_basalt::vio::StaticHold;
@@ -50,10 +51,11 @@ use visloc_ros2::dds::latched_qos;
 use visloc_ros2::dds::{
     output_qos, publish_logged, sensor_qos, spawn_receiver, RosNode, StaticTfListener,
 };
-use visloc_ros2::image::decode_luma;
+use visloc_ros2::image::{decode_luma, tracked_features_image};
 use visloc_ros2::map_localize::se3_from_ros;
 use visloc_ros2::msgs::{
-    Image, Imu, Int32, Odometry, Path, PoseStamped, PoseWithCovarianceStamped, TfMessage,
+    Header, Image, Imu, Int32, Odometry, Path, PointCloud2, PoseStamped, PoseWithCovarianceStamped,
+    TfMessage, Time,
 };
 use visloc_ros2::odom_bridge::{BridgeState, OdomBridge};
 use visloc_ros2::params::NodeArgs;
@@ -61,7 +63,7 @@ use visloc_ros2::sync::{SensorPacket, VioInputs};
 use visloc_ros2::tf_tree::StaticTransforms;
 use visloc_ros2::tracking::{TrackingConfig, TrackingMonitor, TrackingVerdict};
 use visloc_ros2::vio::{
-    imu_sample_from_msg, odometry_msg, pose_stamped_msg, rebase, tf_msg, PathAccumulator,
+    imu_sample_from_msg, odometry_msg, pose_stamped_msg, rebase, ros_pose, tf_msg, PathAccumulator,
     TrackedFrame, VioCore, VioError, VioEstimate, VioFrames, VioFrontend, VioOptions,
 };
 use visloc_ros2::vio_external::{
@@ -91,6 +93,8 @@ PARAMETERS (--name value  or  -p name:=value):
                          outputs unless base_frame is set                        [imu_link]
   base_frame             publish this frame's pose instead (e.g. base_link, REP-105),
                          placed relative to body_frame by /tf_static             [none]
+  debug_image_frame      frame_id on the tracked-feature image
+                         [camera_infra1_optical_frame]
   publish_tf             publish odom_frame -> child frame on /tf                [true]
   publish_path           publish nav_msgs/Path                                   [true]
   path_max_length        poses kept in the published path (drop-oldest)          [2000]
@@ -113,6 +117,8 @@ PARAMETERS (--name value  or  -p name:=value):
   map_frame              frame of the corrected outputs (with mapper)           [map]
   mapper_queue           mapper packets queued before new ones are dropped      [64]
   mapper_optimize_every_k  new keyframes between background global BA passes   [100]
+  mapper_loop_closure_factors  add accepted loop factors to global BA           [false]
+  mapper_pose_graph_loops  apply accepted loop edges in the pose graph           [false]
   mapper_trajectory_out  on shutdown (SIGINT/SIGTERM), write the loop-closed
                          trajectory of every frame here (TUM, IMU frame)        [none]
   lost_min_observations  lost tracking: fewer tracked observations per frame than
@@ -155,6 +161,11 @@ TOPICS (remap with --remap from=to or -r from:=to):
        odom_reset (std_msgs/Int32, estimator resets so far; transient-local)
        with mapper: map_pose (geometry_msgs/PoseStamped), map_path (nav_msgs/Path),
        map_frame -> odom_frame on /tf
+       landmarks_cloud (sensor_msgs/PointCloud2; accumulated 2 cm voxel map with mapper),
+       global_landmarks_cloud (sensor_msgs/PointCloud2; same accumulated map),
+       global_path (nav_msgs/Path; all poses, final loop-closed trajectory on shutdown),
+       landmarks_delta (sensor_msgs/PointCloud2; newly occupied map voxels),
+       debug_image (sensor_msgs/Image; cam0 KLT tracks, mono8)
 ";
 
 fn main() {
@@ -447,6 +458,12 @@ fn run() -> Result<(), String> {
     let tf_static_topic = args.topic("/tf_static");
     let map_pose_topic = args.topic("map_pose");
     let map_path_topic = args.topic("map_path");
+    let landmarks_cloud_topic = args.topic("landmarks_cloud");
+    let global_landmarks_cloud_topic = args.topic("global_landmarks_cloud");
+    let global_path_topic = args.topic("global_path");
+    let landmarks_delta_topic = args.topic("landmarks_delta");
+    let debug_image_topic = args.topic("debug_image");
+    let debug_image_frame = args.string_or("debug_image_frame", "camera_infra1_optical_frame");
     let odom_reset_topic = args.topic("odom_reset");
     let odom_fix_topic = args.topic("odom_fix");
     let vio_recover_topic = args.topic("vio_recover");
@@ -517,6 +534,14 @@ fn run() -> Result<(), String> {
     let imu_sub = ros.subscription::<Imu>(&imu_topic, sensor_qos(imu_depth))?;
     let odom_pub = ros.publisher::<Odometry>(&odom_topic, output_qos(10))?;
     let pose_pub = ros.publisher::<PoseStamped>(&pose_topic, output_qos(10))?;
+    let landmarks_cloud_pub =
+        ros.publisher::<PointCloud2>(&landmarks_cloud_topic, output_qos(1))?;
+    let global_landmarks_cloud_pub =
+        ros.publisher::<PointCloud2>(&global_landmarks_cloud_topic, output_qos(1))?;
+    let global_path_pub = ros.publisher::<Path>(&global_path_topic, output_qos(1))?;
+    let landmarks_delta_pub =
+        ros.publisher::<PointCloud2>(&landmarks_delta_topic, output_qos(1))?;
+    let debug_image_pub = ros.publisher::<Image>(&debug_image_topic, output_qos(1))?;
     let odom_reset_pub = ros.publisher::<Int32>(&odom_reset_topic, latched_qos(1))?;
     publish_logged(&odom_reset_pub, Int32 { data: 0 }, "odom_reset");
     let path_pub = if publish_path {
@@ -701,7 +726,10 @@ fn run() -> Result<(), String> {
     }
     if let Some(params) = &mapper_params {
         eprintln!(
-            "visloc_vio_node: online mapper on; out: {map_pose_topic}{} and {} -> {} on /tf",
+            "visloc_vio_node: online mapper on; loop closure factors={}, pose graph loops={}; \
+             out: {map_pose_topic}{} {global_path_topic} and {} -> {} on /tf",
+            params.loop_closure_factors,
+            params.pose_graph_loops,
             if publish_path {
                 format!(" {map_path_topic}")
             } else {
@@ -746,6 +774,8 @@ fn run() -> Result<(), String> {
 
     let mut path = PathAccumulator::new(path_max_length);
     let mut map_path = PathAccumulator::new(path_max_length);
+    let mut global_path = PathAccumulator::unbounded();
+    let mut last_global_path_publish: Option<Instant> = None;
     let mut processed = 0u64;
     let mut generation = 0u64;
     let mut error_log = RateLimitedLog::new(Duration::from_secs(2));
@@ -753,6 +783,8 @@ fn run() -> Result<(), String> {
     let mut last_status = Instant::now();
     let mut estimator_time = StageTime::default();
     let mut monitor = TrackingMonitor::new(tracking);
+    let mut last_landmark_generation = 0;
+    let mut last_full_landmark_publish = None;
     let mut resets = 0i32;
     let mut held = 0u64;
     let mut observations = ObservationStats::default();
@@ -868,7 +900,23 @@ fn run() -> Result<(), String> {
             continue;
         }
         let started = Instant::now();
-        let estimated = tracked.and_then(|frame| backend.estimate_with_marg_data(frame));
+        let estimated = match tracked {
+            Ok(frame) => {
+                if frame.frame_id() % 2 == 0 {
+                    let image = tracked_features_image(
+                        Header::new(
+                            Time::from_nanos(frame.header_stamp_ns()),
+                            debug_image_frame.clone(),
+                        ),
+                        frame.left_image(),
+                        frame.observations(),
+                    );
+                    publish_logged(&debug_image_pub, image, "debug_image");
+                }
+                backend.estimate_with_marg_data(frame)
+            }
+            Err(error) => Err(error),
+        };
         estimator_time.add(started.elapsed());
         // Why the estimator must start over, if it must.
         let mut estimated = estimated;
@@ -1024,6 +1072,58 @@ fn run() -> Result<(), String> {
                     estimate
                 };
                 publish_logged(&odom_pub, odometry_msg(&estimate, &output_frames), "odom");
+                if estimate.frame_id % 5 == 0 {
+                    if let (Some(session), Some(params)) = (&mapper, &mapper_params) {
+                        let full_cloud_due = last_full_landmark_publish
+                            .is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(10));
+                        if let Some((cloud_generation, full_cloud, new_points)) = session
+                            .take_landmark_cloud_update(last_landmark_generation, full_cloud_due)
+                        {
+                            if cloud_generation != last_landmark_generation
+                                && !new_points.is_empty()
+                            {
+                                let delta = PointCloud2::xyz(
+                                    Header::new(
+                                        Time::from_nanos(estimate.header_stamp_ns),
+                                        params.map_frame.clone(),
+                                    ),
+                                    new_points,
+                                );
+                                publish_logged(&landmarks_delta_pub, delta, "landmarks_delta");
+                            }
+                            if let Some(points) = full_cloud.filter(|points| !points.is_empty()) {
+                                let cloud = PointCloud2::xyz(
+                                    Header::new(
+                                        Time::from_nanos(estimate.header_stamp_ns),
+                                        params.map_frame.clone(),
+                                    ),
+                                    points,
+                                );
+                                publish_logged(
+                                    &landmarks_cloud_pub,
+                                    cloud.clone(),
+                                    "landmarks_cloud",
+                                );
+                                publish_logged(
+                                    &global_landmarks_cloud_pub,
+                                    cloud,
+                                    "global_landmarks_cloud",
+                                );
+                                last_full_landmark_publish = Some(Instant::now());
+                            }
+                            last_landmark_generation = cloud_generation;
+                        }
+                    } else {
+                        let cloud = PointCloud2::xyz(
+                            Header::new(
+                                Time::from_nanos(estimate.header_stamp_ns),
+                                frames.odom_frame.clone(),
+                            ),
+                            backend.landmark_positions_world(),
+                        );
+                        publish_logged(&landmarks_cloud_pub, cloud, "landmarks_cloud");
+                    }
+                }
                 let pose = pose_stamped_msg(&estimate, &output_frames);
                 if let Some(path_pub) = &path_pub {
                     path.push(pose.clone());
@@ -1041,6 +1141,17 @@ fn run() -> Result<(), String> {
                     if let Some(map_path_pub) = &map_path_pub {
                         map_path.push(map_pose.clone());
                         publish_logged(map_path_pub, map_path.msg(&params.map_frame), "map_path");
+                    }
+                    global_path.push(map_pose.clone());
+                    let global_path_due = last_global_path_publish
+                        .is_none_or(|last| last.elapsed() >= Duration::from_secs(1));
+                    if global_path_due {
+                        publish_logged(
+                            &global_path_pub,
+                            global_path.msg(&params.map_frame),
+                            "global_path",
+                        );
+                        last_global_path_publish = Some(Instant::now());
                     }
                     if let Some(map_pose_pub) = &map_pose_pub {
                         publish_logged(map_pose_pub, map_pose, "map_pose");
@@ -1133,14 +1244,26 @@ fn run() -> Result<(), String> {
     }
     // Only a shutdown signal leaves the loop, and only with the mapper.
     match (mapper, &mapper_params) {
-        (Some(session), Some(params)) => finish_mapper(session, params),
+        (Some(session), Some(params)) => finish_mapper(
+            session,
+            params,
+            &landmarks_cloud_pub,
+            &global_landmarks_cloud_pub,
+            &global_path_pub,
+        ),
         _ => Ok(()),
     }
 }
 
 /// Runs the mapper's final global optimization and writes the corrected
 /// trajectory if asked to.
-fn finish_mapper(session: MapperSession, params: &MapperParams) -> Result<(), String> {
+fn finish_mapper(
+    session: MapperSession,
+    params: &MapperParams,
+    landmarks_cloud_pub: &Publisher<PointCloud2>,
+    global_landmarks_cloud_pub: &Publisher<PointCloud2>,
+    global_path_pub: &Publisher<Path>,
+) -> Result<(), String> {
     eprintln!(
         "visloc_vio_node: final mapper optimization ({})",
         session.status().summary()
@@ -1160,6 +1283,35 @@ fn finish_mapper(session: MapperSession, params: &MapperParams) -> Result<(), St
             "visloc_vio_node: wrote the loop-closed trajectory to {}",
             path.display()
         );
+    }
+    let path_stamp = finished
+        .trajectory
+        .last()
+        .map_or(0, |(stamp_ns, _)| *stamp_ns);
+    let global_path = Path {
+        header: Header::new(Time::from_nanos(path_stamp), params.map_frame.clone()),
+        poses: finished
+            .trajectory
+            .iter()
+            .map(|(stamp_ns, pose)| PoseStamped {
+                header: Header::new(Time::from_nanos(*stamp_ns), params.map_frame.clone()),
+                pose: ros_pose(pose),
+            })
+            .collect(),
+    };
+    publish_logged(global_path_pub, global_path, "global_path");
+    if !finished.landmarks.is_empty() {
+        let stamp_ns = finished
+            .trajectory
+            .last()
+            .map_or(0, |(stamp_ns, _)| *stamp_ns);
+        let cloud = PointCloud2::xyz(
+            Header::new(Time::from_nanos(stamp_ns), params.map_frame.clone()),
+            finished.landmarks,
+        );
+        publish_logged(landmarks_cloud_pub, cloud.clone(), "landmarks_cloud");
+        publish_logged(global_landmarks_cloud_pub, cloud, "global_landmarks_cloud");
+        std::thread::sleep(Duration::from_millis(250));
     }
     Ok(())
 }

@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 
 use visloc_basalt::config::BasaltConfig;
+use visloc_basalt::mapper::NfrMapperHeadlessConfig;
 pub use visloc_basalt::mapper_live::{
     packet_pose_ids, FinishedMap, MapperSession, MapperStatus, OptimizedPoseTracker,
     DEFAULT_QUEUE_CAPACITY,
@@ -32,6 +33,10 @@ pub struct MapperParams {
     /// `mapper_optimize_every_k`: new keyframes between background global
     /// BA passes (a loop closure can start one earlier).
     pub optimize_every_k: usize,
+    /// Add verified loop-closure relative-pose factors to global BA.
+    pub loop_closure_factors: bool,
+    /// Retain accepted loop edges for the pose-graph correction.
+    pub pose_graph_loops: bool,
     /// `mapper_trajectory_out`: TUM file for the final corrected trajectory.
     pub trajectory_out: Option<PathBuf>,
 }
@@ -47,6 +52,8 @@ impl MapperParams {
             "mapper_optimize_every_k",
             OnlineMapperConfig::default().optimize_every_k,
         )?;
+        let loop_closure_factors = args.flag("mapper_loop_closure_factors", false)?;
+        let pose_graph_loops = args.flag("mapper_pose_graph_loops", false)?;
         let trajectory_out = args
             .string("mapper_trajectory_out")
             .filter(|path| !path.is_empty())
@@ -67,19 +74,44 @@ impl MapperParams {
             map_frame,
             queue_capacity,
             optimize_every_k,
+            loop_closure_factors,
+            pose_graph_loops,
             trajectory_out,
         }))
     }
 }
 
-/// [`visloc_basalt::mapper_live::new_online_mapper`] with the node's
-/// `mapper_optimize_every_k`.
+/// Builds the online mapper with the node's optimization parameters.
 pub fn new_online_mapper(
     calibration: &BasaltCalibration,
     config: &BasaltConfig,
     params: &MapperParams,
 ) -> Result<OnlineNfrMapper, String> {
-    visloc_basalt::mapper_live::new_online_mapper(calibration, config, params.optimize_every_k)
+    let mapper_config = config
+        .mapper_config()
+        .map_err(|error| format!("mapper config: {error:?}"))?;
+    let feature_config = config
+        .offline_mapper_config()
+        .map_err(|error| format!("mapper feature config: {error:?}"))?;
+    let optimize_config = config
+        .mapper_global_ba_config()
+        .map_err(|error| format!("mapper global BA config: {error:?}"))?;
+    Ok(OnlineNfrMapper::new(
+        mapper_config,
+        calibration.clone(),
+        feature_config,
+        optimize_config,
+        OnlineMapperConfig {
+            optimize_every_k: params.optimize_every_k,
+            loop_closure_factors: params.loop_closure_factors,
+            pose_graph_loops: params.pose_graph_loops,
+            headless: NfrMapperHeadlessConfig {
+                num_opt_iter: 10,
+                ..NfrMapperHeadlessConfig::default()
+            },
+            ..OnlineMapperConfig::default()
+        },
+    ))
 }
 
 /// `/tf` transform `map_frame -> odom_frame`.
@@ -167,6 +199,8 @@ mod tests {
                 map_frame: "map".into(),
                 queue_capacity: DEFAULT_QUEUE_CAPACITY,
                 optimize_every_k: OnlineMapperConfig::default().optimize_every_k,
+                loop_closure_factors: false,
+                pose_graph_loops: false,
                 trajectory_out: None,
             })
         );
@@ -181,6 +215,10 @@ mod tests {
             "-p",
             "mapper_optimize_every_k:=20",
             "-p",
+            "mapper_loop_closure_factors:=true",
+            "-p",
+            "mapper_pose_graph_loops:=true",
+            "-p",
             "mapper_trajectory_out:=/tmp/t.tum",
         ])
         .unwrap();
@@ -188,6 +226,8 @@ mod tests {
         assert_eq!(params.map_frame, "world");
         assert_eq!(params.queue_capacity, 16);
         assert_eq!(params.optimize_every_k, 20);
+        assert!(params.loop_closure_factors);
+        assert!(params.pose_graph_loops);
         assert_eq!(params.trajectory_out, Some(PathBuf::from("/tmp/t.tum")));
         assert!(args.finish().is_ok());
 

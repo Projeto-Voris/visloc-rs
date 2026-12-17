@@ -1826,6 +1826,31 @@ impl NfrMapper {
         NfrMapperCurrentPoints { points, ids }
     }
 
+    /// Return each initialized mapper landmark once in the optimized world
+    /// frame, using the landmark's host camera pose.
+    pub fn landmark_positions_world(&self) -> Vec<[f64; 3]> {
+        let Some(calibration) = self.calibration.as_ref() else {
+            return Vec::new();
+        };
+        self.lmdb
+            .landmarks
+            .values()
+            .filter_map(|landmark| {
+                let position_in_host = landmark.position_in_host()?;
+                let world_from_imu = self.frame_poses.get(&landmark.host.frame_id)?;
+                let imu_from_camera = calibration.camera_to_imu(landmark.host.cam_id)?;
+                let point = world_from_imu
+                    .compose(imu_from_camera)
+                    .transform_point(&nalgebra::Point3::from(position_in_host));
+                point
+                    .coords
+                    .iter()
+                    .all(|coordinate| coordinate.is_finite())
+                    .then_some([point.x, point.y, point.z])
+            })
+            .collect()
+    }
+
     /// Source-compatible spelling for the inherited helper.
     #[allow(non_snake_case)]
     pub fn getCurrentPoints(&self) -> NfrMapperCurrentPoints {

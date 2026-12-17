@@ -289,13 +289,18 @@ impl VioFrontend {
         gyro_bias: Vector3<f64>,
     ) -> Result<TrackedFrame, VioError> {
         check_resolution(&self.calibration, &packet)?;
+        let left_image = packet.left.clone();
         let header = FrameHeader::new(self.next_frame_id, &packet);
         let tracks = self
             .stage
             .process(euroc_frame(header.frame_id, packet), gyro_bias)
             .map_err(basalt_error)?;
         self.next_frame_id += 1;
-        Ok(TrackedFrame { header, tracks })
+        Ok(TrackedFrame {
+            header,
+            tracks,
+            left_image,
+        })
     }
 
     /// Drops all tracks; the next frame starts a new stream.
@@ -351,17 +356,40 @@ impl VioBackend {
     pub fn add_external_factor(&mut self, factor: visloc_basalt::vio::ExternalFactor) {
         self.stage.add_external_factor(factor);
     }
+
+    /// Active-window landmark positions in Basalt's world/odom frame.
+    pub fn landmark_positions_world(&self) -> Vec<[f32; 3]> {
+        self.stage
+            .landmark_positions_world()
+            .into_iter()
+            .map(|(_, point)| [point.x as f32, point.y as f32, point.z as f32])
+            .filter(|point| point.iter().all(|coordinate| coordinate.is_finite()))
+            .collect()
+    }
 }
 
 /// One frame tracked by [`VioFrontend`], bound for [`VioBackend`].
 pub struct TrackedFrame {
     header: FrameHeader,
     tracks: BasaltFrontendPacket,
+    left_image: RawU16Image,
 }
 
 impl TrackedFrame {
     pub const fn frame_id(&self) -> u64 {
         self.header.frame_id
+    }
+
+    pub const fn header_stamp_ns(&self) -> i64 {
+        self.header.header_stamp_ns
+    }
+
+    pub fn left_image(&self) -> &RawU16Image {
+        &self.left_image
+    }
+
+    pub fn observations(&self) -> &[visloc_basalt::TrackObservation] {
+        &self.tracks.tracks.observations
     }
 }
 
@@ -594,21 +622,30 @@ pub fn tf_msg(estimate: &VioEstimate, frames: &VioFrames) -> TfMessage {
 #[derive(Debug)]
 pub struct PathAccumulator {
     poses: VecDeque<PoseStamped>,
-    max_len: usize,
+    max_len: Option<usize>,
 }
 
 impl PathAccumulator {
     pub fn new(max_len: usize) -> Self {
         Self {
             poses: VecDeque::new(),
-            max_len: max_len.max(1),
+            max_len: Some(max_len.max(1)),
+        }
+    }
+
+    pub fn unbounded() -> Self {
+        Self {
+            poses: VecDeque::new(),
+            max_len: None,
         }
     }
 
     pub fn push(&mut self, pose: PoseStamped) {
         self.poses.push_back(pose);
-        while self.poses.len() > self.max_len {
-            self.poses.pop_front();
+        if let Some(max_len) = self.max_len {
+            while self.poses.len() > max_len {
+                self.poses.pop_front();
+            }
         }
     }
 
@@ -745,6 +782,16 @@ mod tests {
         assert_eq!(path.msg("odom").poses.len(), 2);
         let tf = tf_msg(&estimate(), &frames());
         assert_eq!(tf.transforms[0].child_frame_id, "imu_link");
+    }
+
+    #[test]
+    fn unbounded_path_keeps_every_pose() {
+        let mut path = PathAccumulator::unbounded();
+        for _ in 0..5 {
+            path.push(pose_stamped_msg(&estimate(), &frames()));
+        }
+        assert_eq!(path.len(), 5);
+        assert_eq!(path.msg("odom").poses.len(), 5);
     }
 
     #[test]
