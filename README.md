@@ -220,6 +220,25 @@ ROS 2 nodes publish `map -> odom` for Nav2. Details:
 - [Reproducibility contract](docs/reproducibility.md)
 - [Roadmap](docs/roadmap.md), [contributing](CONTRIBUTING.md), [security](SECURITY.md), [changelog](CHANGELOG.md)
 
+## Changes in This Fork
+
+The ROS 2 VIO node includes additions for online mapping and visualization:
+
+- With `mapper:=true`, `mapper_loop_closure_factors` and
+  `mapper_pose_graph_loops` enable accepted loop constraints in global
+  optimization and pose-graph correction.
+- `global_path` publishes the unbounded map-frame trajectory and the complete
+  loop-closed path after final optimization. `landmarks_cloud` and
+  `global_landmarks_cloud` publish the accumulated 2 cm voxel-filtered map;
+  `landmarks_delta` publishes newly occupied map voxels. Without the online
+  mapper, `landmarks_cloud` contains the active VIO-window landmarks.
+- `debug_image` publishes a mono8 cam0 image with KLT tracks, refreshed every
+  other frame. The optional `mapper_trajectory_out` parameter writes the
+  final corrected trajectory in TUM format on shutdown.
+
+See the [ROS 2 package README](ros2/visloc-ros2/README.md) for topic and
+parameter details.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
